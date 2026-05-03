@@ -1,0 +1,13 @@
+<svg width="128" height="128" viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title">
+  <title id="title">Black Diamondz mark</title>
+  <rect width="128" height="128" fill="#000000"/>
+  <defs>
+    <linearGradient id="champagne" x1="27" y1="26" x2="100" y2="105" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F1B08B"/>
+      <stop offset="0.46" stop-color="#BD9574"/>
+      <stop offset="1" stop-color="#8E6B50"/>
+    </linearGradient>
+  </defs>
+  <path d="M30 42.5L49.2 24H78.8L98 42.5L64 86L30 42.5Z" fill="none" stroke="url(#champagne)" stroke-width="7.5" stroke-linejoin="miter"/>
+  <path d="M39 102H89" stroke="url(#champagne)" stroke-width="7.5" stroke-linecap="square"/>
+</svg>

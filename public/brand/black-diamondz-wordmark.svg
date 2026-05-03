@@ -1,0 +1,14 @@
+<svg width="520" height="70" viewBox="0 0 520 70" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title">
+  <title id="title">Black Diamondz</title>
+  <defs>
+    <linearGradient id="champagne" x1="0" y1="0" x2="500" y2="62" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E7B58C"/>
+      <stop offset="0.52" stop-color="#BD9574"/>
+      <stop offset="1" stop-color="#8A684F"/>
+    </linearGradient>
+  </defs>
+  <path d="M12 34L24 22H42L54 34L33 58L12 34Z" fill="none" stroke="url(#champagne)" stroke-width="4" stroke-linejoin="miter"/>
+  <path d="M19 64H47" stroke="url(#champagne)" stroke-width="4" stroke-linecap="square"/>
+  <text x="76" y="42" fill="url(#champagne)" font-family="Cormorant Garamond, Georgia, serif" font-size="24" letter-spacing="7">BLACK DIAMONDZ</text>
+  <text x="388" y="42" fill="url(#champagne)" font-family="Georgia, serif" font-size="21" letter-spacing="5">黛晶</text>
+</svg>
