@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { NavLink, Route, Routes, useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
   BadgeCheck,
   Bell,
@@ -72,6 +72,59 @@ type RouteItem = {
   icon: LucideIcon;
   description: string;
 };
+
+type AiRun = {
+  key: string;
+  agentName: string;
+  title: string;
+  targetLabel: string;
+  steps: string[];
+  activeStep: number;
+  status: 'running' | 'complete';
+  loadingLabel: string;
+};
+
+type AiRunOptions = Omit<AiRun, 'activeStep' | 'status'>;
+
+const isTestRuntime = typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('jsdom');
+const wizardStepMs = isTestRuntime ? 10 : 460;
+const wizardCompleteMs = isTestRuntime ? 15 : 720;
+
+const aiStepPresets = {
+  matching: ['Reading client profile', 'Scanning inventory', 'Comparing reason chips', 'Checking consent', 'Preparing draft'],
+  property: ['Reading website CMS metadata', 'Finding buyer fit', 'Checking privacy tier', 'Preparing shortlist'],
+  drafting: ['Reading source records', 'Applying private-office tone', 'Running compliance guardrail', 'Holding draft for approval'],
+  knowledge: ['Searching approved sources', 'Verifying citation', 'Preparing sourced answer'],
+  briefing: ['Aggregating private-office signals', 'Identifying exceptions', 'Preparing executive summary'],
+  integration: ['Reading connector snapshot', 'Validating scopes', 'Refreshing local demo data'],
+  concierge: ['Reading request context', 'Checking consent and access lane', 'Suggesting routed handoff', 'Preparing approval record'],
+};
+
+function approvalKey(agent: string, targetType: string, targetId: string) {
+  return `approval:${agent}:${targetType}:${targetId}`;
+}
+
+function syncKey(integrationId: string) {
+  return `sync:${integrationId}`;
+}
+
+function exportKey(objectType: string, objectId: string) {
+  return `export:${objectType}:${objectId}`;
+}
+
+function sendKey(objectType: string, objectId: string) {
+  return `send:${objectType}:${objectId}`;
+}
+
+function stepsForAgent(agent: string, targetType: string) {
+  const value = `${agent} ${targetType}`.toLowerCase();
+  if (value.includes('matching') || value.includes('match') || value.includes('profile enrichment')) return aiStepPresets.matching;
+  if (value.includes('property')) return aiStepPresets.property;
+  if (value.includes('knowledge') || value.includes('rag')) return aiStepPresets.knowledge;
+  if (value.includes('briefing') || value.includes('report')) return aiStepPresets.briefing;
+  if (value.includes('concierge') || value.includes('club')) return aiStepPresets.concierge;
+  return aiStepPresets.drafting;
+}
 
 const navGroups: Array<{ label: string; items: RouteItem[] }> = [
   {
@@ -177,63 +230,218 @@ function App() {
   const [state, setState] = useState<DemoState>(() => loadState());
   const [detail, setDetail] = useState<Detail>(null);
   const [query, setQuery] = useState('');
+  const [aiRun, setAiRun] = useState<AiRun | null>(null);
+  const aiTimers = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const navigate = useNavigate();
 
   useEffect(() => {
     saveState(state);
   }, [state]);
 
+  useEffect(() => {
+    return () => {
+      aiTimers.current.forEach((timer) => clearTimeout(timer));
+    };
+  }, []);
+
   const mutate = (producer: (current: DemoState) => DemoState) => {
     setState((current) => producer(current));
   };
 
+  const clearAiTimers = () => {
+    aiTimers.current.forEach((timer) => clearTimeout(timer));
+    aiTimers.current = [];
+  };
+
+  const runAiAction = (options: AiRunOptions, complete: () => void) => {
+    const steps = options.steps.length > 0 ? options.steps : aiStepPresets.drafting;
+    clearAiTimers();
+    setAiRun({ ...options, steps, activeStep: 0, status: 'running' });
+
+    steps.slice(1).forEach((_, index) => {
+      aiTimers.current.push(setTimeout(() => {
+        setAiRun((current) => current?.key === options.key ? { ...current, activeStep: index + 1 } : current);
+      }, wizardStepMs * (index + 1)));
+    });
+
+    aiTimers.current.push(setTimeout(() => {
+      complete();
+      setAiRun((current) => current?.key === options.key ? { ...current, activeStep: steps.length - 1, status: 'complete' } : current);
+    }, wizardStepMs * steps.length));
+
+    aiTimers.current.push(setTimeout(() => {
+      setAiRun((current) => current?.key === options.key ? null : current);
+    }, wizardStepMs * steps.length + wizardCompleteMs));
+  };
+
   const actions = {
     open: setDetail,
-    selectClient: (clientId: string) => mutate((current) => audit({ ...current, selectedClientId: clientId }, 'client_selected_for_matching', 'client', clientId)),
+    runAiAction,
+    isAiRunning: (key: string) => aiRun?.key === key && aiRun.status === 'running',
+    selectClient: (clientId: string) =>
+      runAiAction({
+        key: `select-client:${clientId}`,
+        agentName: 'Matching Engine',
+        title: 'Refreshing client matches',
+        targetLabel: state.clients.find((client) => client.id === clientId)?.name || clientId,
+        steps: aiStepPresets.matching,
+        loadingLabel: 'Matching...',
+      }, () => mutate((current) => audit({ ...current, selectedClientId: clientId }, 'client_selected_for_matching', 'client', clientId))),
     addApproval: (agent: string, targetType: string, targetId: string, output: string, sources: string[]) =>
-      mutate((current) => addApproval(current, agent, targetType, targetId, output, sources)),
-    simulateAllClientOutreach: () => mutate((current) => simulateAllClientOutreach(current)),
+      runAiAction({
+        key: approvalKey(agent, targetType, targetId),
+        agentName: agent,
+        title: 'Preparing approval-held draft',
+        targetLabel: `${targetType} · ${targetId}`,
+        steps: stepsForAgent(agent, targetType),
+        loadingLabel: targetType === 'match' ? 'Drafting...' : 'Checking...',
+      }, () => mutate((current) => addApproval(current, agent, targetType, targetId, output, sources))),
+    simulateAllClientOutreach: () =>
+      runAiAction({
+        key: 'all-client-outreach',
+        agentName: 'Luxury Property Matching Agent',
+        title: 'Simulating all-client outreach',
+        targetLabel: `${state.clients.length} private clients`,
+        steps: [...aiStepPresets.matching, `Preparing ${state.clients.length} approval drafts`],
+        loadingLabel: 'Drafting...',
+      }, () => mutate((current) => simulateAllClientOutreach(current))),
     approve: (approvalId: string) => mutate((current) => updateApproval(current, approvalId, 'Approved')),
     reject: (approvalId: string) => mutate((current) => updateApproval(current, approvalId, 'Rejected')),
-    send: (objectType: string, objectId: string) => mutate((current) => simulateSend(current, objectType, objectId)),
-    export: (objectType: string, objectId: string) => mutate((current) => simulateExport(current, objectType, objectId)),
+    send: (objectType: string, objectId: string) =>
+      runAiAction({
+        key: sendKey(objectType, objectId),
+        agentName: 'Outbound Guardrail Agent',
+        title: 'Simulating approved send',
+        targetLabel: `${objectType} · ${objectId}`,
+        steps: aiStepPresets.drafting,
+        loadingLabel: 'Checking...',
+      }, () => mutate((current) => simulateSend(current, objectType, objectId))),
+    export: (objectType: string, objectId: string) =>
+      runAiAction({
+        key: exportKey(objectType, objectId),
+        agentName: objectType.includes('report') || objectType.includes('audit') ? 'Executive Reporting Agent' : 'Document Pack Agent',
+        title: objectType.includes('report') || objectType.includes('audit') ? 'Preparing simulated report export' : 'Preparing simulated export pack',
+        targetLabel: `${objectType} · ${objectId}`,
+        steps: objectType.includes('report') || objectType.includes('audit') ? aiStepPresets.briefing : aiStepPresets.property,
+        loadingLabel: 'Exporting...',
+      }, () => mutate((current) => simulateExport(current, objectType, objectId))),
     audit: (action: string, objectType: string, objectId: string) => mutate((current) => audit(current, action, objectType, objectId)),
     advanceDeal: (dealId: string) =>
-      mutate((current) =>
+      runAiAction({
+        key: `deal-stage:${dealId}`,
+        agentName: 'Deal Flow Assistant',
+        title: 'Checking deal stage movement',
+        targetLabel: dealId,
+        steps: aiStepPresets.briefing,
+        loadingLabel: 'Checking...',
+      }, () => mutate((current) =>
         audit({
           ...current,
           deals: current.deals.map((deal) => deal.id === dealId ? { ...deal, stage: nextDealStage(deal.stage) } : deal),
         }, 'deal_stage_changed', 'deal', dealId),
-      ),
+      )),
     routeConcierge: (requestId: string) =>
-      mutate((current) =>
+      runAiAction({
+        key: `concierge-route:${requestId}`,
+        agentName: 'Concierge Routing Agent',
+        title: 'Suggesting concierge route',
+        targetLabel: requestId,
+        steps: aiStepPresets.concierge,
+        loadingLabel: 'Routing...',
+      }, () => mutate((current) =>
         audit({
           ...current,
           concierge: current.concierge.map((request) => request.id === requestId ? { ...request, status: 'In progress' } : request),
         }, 'concierge_request_routed', 'concierge_request', requestId),
-      ),
+      )),
     completeConcierge: (requestId: string) =>
-      mutate((current) =>
+      runAiAction({
+        key: `concierge-complete:${requestId}`,
+        agentName: 'Concierge Proof Agent',
+        title: 'Preparing completion proof',
+        targetLabel: requestId,
+        steps: aiStepPresets.concierge,
+        loadingLabel: 'Checking...',
+      }, () => mutate((current) =>
         audit({
           ...current,
           concierge: current.concierge.map((request) => request.id === requestId ? { ...request, status: 'Completed' } : request),
         }, 'concierge_request_completed', 'concierge_request', requestId),
-      ),
+      )),
     routeClub: (enquiryId: string) =>
-      mutate((current) =>
+      runAiAction({
+        key: `club-route:${enquiryId}`,
+        agentName: 'Club Diamondz Concierge Agent',
+        title: 'Reviewing Club Diamondz access lane',
+        targetLabel: enquiryId,
+        steps: aiStepPresets.concierge,
+        loadingLabel: 'Routing...',
+      }, () => mutate((current) =>
         audit({
           ...current,
           clubEnquiries: current.clubEnquiries.map((enquiry) => enquiry.id === enquiryId ? { ...enquiry, status: 'Routed' } : enquiry),
         }, 'club_diamondz_enquiry_routed', 'club_enquiry', enquiryId),
-      ),
+      )),
     qualifyLead: (leadId: string) =>
-      mutate((current) =>
+      runAiAction({
+        key: `lead-intent:${leadId}`,
+        agentName: 'Intent Review Agent',
+        title: 'Reviewing lead intent signals',
+        targetLabel: leadId,
+        steps: aiStepPresets.matching,
+        loadingLabel: 'Analysing...',
+      }, () => mutate((current) =>
         audit({
           ...current,
           leads: current.leads.map((lead) => lead.id === leadId ? { ...lead, intentBand: 'High Intent', nextAction: 'Prepare private briefing' } : lead),
         }, 'lead_intent_updated', 'lead', leadId),
-      ),
-    syncIntegration: (integrationId: string) => mutate((current) => integrationId === 'INT-001' ? simulateWebsiteSync(current) : audit(current, 'connector_sync_simulated', 'integration', integrationId)),
+      )),
+    syncIntegration: (integrationId: string) =>
+      runAiAction({
+        key: syncKey(integrationId),
+        agentName: 'Connector Sync Agent',
+        title: integrationId === 'INT-001' ? 'Reading Black Diamondz Website CMS' : 'Reading connector snapshot',
+        targetLabel: state.integrations.find((integration) => integration.id === integrationId)?.label || integrationId,
+        steps: aiStepPresets.integration,
+        loadingLabel: 'Syncing...',
+      }, () => mutate((current) => integrationId === 'INT-001' ? simulateWebsiteSync(current) : audit(current, 'connector_sync_simulated', 'integration', integrationId))),
+    openMetric: (metricId: string) => {
+      setDetail(null);
+      if (metricId === 'm1') {
+        navigate('/concierge');
+        const enquiry = state.clubEnquiries.find((item) => item.status === 'New') || state.clubEnquiries[0];
+        if (enquiry) setDetail({ type: 'club', id: enquiry.id });
+      } else if (metricId === 'm2') {
+        navigate('/property-inventory');
+        mutate((current) => audit(current, 'featured_inventory_opened', 'property_inventory', 'featured'));
+      } else if (metricId === 'm3') {
+        const match = state.matches.find((item) => item.category === 'Off-market' && ['High Intent', 'Offer Ready'].includes(item.intentBand)) || state.matches.find((item) => item.category === 'Off-market');
+        if (match) mutate((current) => audit({ ...current, selectedClientId: match.clientId }, 'off_market_matches_focused', 'match', match.id));
+        navigate('/matching-engine?tab=Off-market');
+      } else if (metricId === 'm4') {
+        const approval = state.approvals.find((item) => item.status === 'Drafted');
+        if (approval) setDetail({ type: 'approval', id: approval.id });
+        mutate((current) => audit(current, 'approval_queue_focused', 'approval_queue', approval?.id || 'none'));
+      } else if (metricId === 'm5') {
+        navigate('/concierge');
+        mutate((current) => audit(current, 'concierge_completion_focused', 'concierge', 'all'));
+      } else if (metricId === 'm6') {
+        navigate('/campaigns');
+        mutate((current) => audit(current, 'campaign_reviewed', 'campaign', 'CAM001'));
+      } else if (metricId === 'm7') {
+        navigate('/conversations');
+        mutate((current) => audit(current, 'conversation_sla_focused', 'conversation', 'open'));
+      } else if (metricId === 'm8') {
+        navigate('/privacy-compliance');
+        mutate((current) => audit(current, 'audit_coverage_focused', 'audit_log', 'all'));
+      } else if (metricId === 'm9') {
+        navigate('/developer-stock');
+        mutate((current) => audit(current, 'developer_stock_matches_focused', 'developer_project', 'all'));
+      } else if (metricId === 'm10') {
+        navigate('/deal-pipeline');
+        mutate((current) => audit(current, 'settlement_pipeline_focused', 'deal', 'settlement'));
+      }
+    },
     reset: () => {
       const reset = resetState();
       setState(reset);
@@ -307,7 +515,12 @@ function App() {
             )}
           </div>
           <Button variant="secondary" onClick={() => setDetail({ type: 'quick-add' })}><Plus size={15} /> Add</Button>
-          <Button onClick={() => actions.addApproval('Director Briefing Agent', 'briefing', 'morning', 'Morning director briefing prepared with high-intent clients, restricted stock, and concierge exceptions.', ['CRM', 'Deals', 'Concierge'])}><Bot size={15} /> Briefing</Button>
+          <Button
+            disabled={actions.isAiRunning(approvalKey('Director Briefing Agent', 'briefing', 'morning'))}
+            onClick={() => actions.addApproval('Director Briefing Agent', 'briefing', 'morning', 'Morning director briefing prepared with high-intent clients, restricted stock, and concierge exceptions.', ['CRM', 'Deals', 'Concierge'])}
+          >
+            <Bot size={15} /> {actions.isAiRunning(approvalKey('Director Briefing Agent', 'briefing', 'morning')) ? 'Preparing...' : 'Briefing'}
+          </Button>
           <Button variant="ghost" ariaLabel="Notifications" onClick={() => setDetail({ type: 'notifications' })}><Bell size={17} /></Button>
         </header>
 
@@ -337,7 +550,7 @@ function App() {
               <Route path="*" element={<NotFound />} />
             </Routes>
           </section>
-          <ApprovalRail approvals={state.approvals} actions={actions} />
+          <ApprovalRail approvals={state.approvals} actions={actions} aiRun={aiRun} />
         </div>
       </main>
       <DetailDrawer detail={detail} state={state} actions={actions} onClose={() => setDetail(null)} />
@@ -347,6 +560,8 @@ function App() {
 
 type Actions = {
   open: (detail: Detail) => void;
+  runAiAction: (options: AiRunOptions, complete: () => void) => void;
+  isAiRunning: (key: string) => boolean;
   selectClient: (clientId: string) => void;
   addApproval: (agent: string, targetType: string, targetId: string, output: string, sources: string[]) => void;
   simulateAllClientOutreach: () => void;
@@ -361,18 +576,25 @@ type Actions = {
   routeClub: (enquiryId: string) => void;
   qualifyLead: (leadId: string) => void;
   syncIntegration: (integrationId: string) => void;
+  openMetric: (metricId: string) => void;
   reset: () => void;
 };
 
-function MetricGrid({ metrics }: { metrics: DemoState['metrics'] }) {
+function MetricGrid({ metrics, actions }: { metrics: DemoState['metrics']; actions: Actions }) {
   return (
     <div className="metric-grid">
       {metrics.map((metric) => (
-        <Surface key={metric.id} className={`metric metric-${metric.tone}`}>
+        <button
+          type="button"
+          key={metric.id}
+          className={`surface metric metric-${metric.tone} metric-button`}
+          onClick={() => actions.openMetric(metric.id)}
+          aria-label={`${metric.label}: ${metric.value}. ${metric.trend}`}
+        >
           <span>{metric.label}</span>
           <strong>{metric.value}</strong>
           <p>{metric.trend}</p>
-        </Surface>
+        </button>
       ))}
     </div>
   );
@@ -404,7 +626,12 @@ function PropertyCardGrid({ properties, actions, compact = false }: { properties
             <FeatureLine property={property} />
             <div className="card-actions">
               <Button variant="secondary" onClick={() => actions.open({ type: 'property', id: property.id })}>Open</Button>
-              <Button onClick={() => actions.addApproval('Luxury Property Matching Agent', 'property', property.id, `Prepare Black Diamondz private outreach for ${property.displayAddress}, ${property.market}. Approval required before any external share.`, ['Black Diamondz Website CMS', property.sourceListingId, 'Client profile'])}>Match</Button>
+              <Button
+                disabled={actions.isAiRunning(approvalKey('Luxury Property Matching Agent', 'property', property.id))}
+                onClick={() => actions.addApproval('Luxury Property Matching Agent', 'property', property.id, `Prepare Black Diamondz private outreach for ${property.displayAddress}, ${property.market}. Approval required before any external share.`, ['Black Diamondz Website CMS', property.sourceListingId, 'Client profile'])}
+              >
+                {actions.isAiRunning(approvalKey('Luxury Property Matching Agent', 'property', property.id)) ? 'Matching...' : 'Match'}
+              </Button>
             </div>
           </div>
         </article>
@@ -433,9 +660,11 @@ function CommandCentre({ state, actions }: { state: DemoState; actions: Actions 
             <h2>{state.websiteSnapshot.featuredTitle}</h2>
             <p>{state.websiteSnapshot.propertyCount} properties and {state.websiteSnapshot.imageCount} cached media assets are available for the local private-office demo.</p>
           </div>
-          <Button variant="secondary" onClick={() => actions.syncIntegration('INT-001')}><RotateCcw size={15} /> Sync website snapshot</Button>
+          <Button variant="secondary" disabled={actions.isAiRunning(syncKey('INT-001'))} onClick={() => actions.syncIntegration('INT-001')}>
+            <RotateCcw size={15} /> {actions.isAiRunning(syncKey('INT-001')) ? 'Syncing...' : 'Sync website snapshot'}
+          </Button>
         </Surface>
-        <MetricGrid metrics={state.metrics.slice(0, 8)} />
+        <MetricGrid metrics={state.metrics.slice(0, 8)} actions={actions} />
         <Surface className="span-all">
           <SurfaceHeader title="Featured homes in Australia" subtitle="Website-style property cards feed the CRM matching workflow." />
           <PropertyCardGrid properties={featuredHomes} actions={actions} />
@@ -475,7 +704,7 @@ function CommandCentre({ state, actions }: { state: DemoState; actions: Actions 
           )} />
         </Surface>
         <Surface>
-          <SurfaceHeader title="Director briefing" subtitle="Creates a sourced briefing draft without external send." action={<Button onClick={() => actions.addApproval('Director Briefing Agent', 'briefing', 'director', 'Director briefing: C001, C010, and C011 need discreet follow-up. Restricted stock requires explicit audience approval.', ['Client profiles', 'Off-market inventory', 'Deal blockers'])}><Bot size={15} /> Generate</Button>} />
+          <SurfaceHeader title="Director briefing" subtitle="Creates a sourced briefing draft without external send." action={<Button disabled={actions.isAiRunning(approvalKey('Director Briefing Agent', 'briefing', 'director'))} onClick={() => actions.addApproval('Director Briefing Agent', 'briefing', 'director', 'Director briefing: C001, C010, and C011 need discreet follow-up. Restricted stock requires explicit audience approval.', ['Client profiles', 'Off-market inventory', 'Deal blockers'])}><Bot size={15} /> {actions.isAiRunning(approvalKey('Director Briefing Agent', 'briefing', 'director')) ? 'Generating...' : 'Generate'}</Button>} />
           <p className="quiet-block">Morning briefings combine high-intent clients, off-market availability, concierge exceptions, and approval queue status.</p>
         </Surface>
       </div>
@@ -564,7 +793,12 @@ function LeadsIntent({ state, actions }: { state: DemoState; actions: Actions })
 function PropertyInventory({ state, actions }: { state: DemoState; actions: Actions }) {
   return (
     <>
-      <Header eyebrow="Website-sourced inventory" title="Property Inventory" subtitle="Featured homes, off-market previews, developer releases, imagery, source IDs, and confidentiality tiers." action={<Button onClick={() => actions.syncIntegration('INT-001')}><RotateCcw size={15} /> Sync CMS</Button>} />
+      <Header
+        eyebrow="Website-sourced inventory"
+        title="Property Inventory"
+        subtitle="Featured homes, off-market previews, developer releases, imagery, source IDs, and confidentiality tiers."
+        action={<Button disabled={actions.isAiRunning(syncKey('INT-001'))} onClick={() => actions.syncIntegration('INT-001')}><RotateCcw size={15} /> {actions.isAiRunning(syncKey('INT-001')) ? 'Syncing...' : 'Sync CMS'}</Button>}
+      />
       <div className="page-grid">
         <Surface className="span-all">
           <SurfaceHeader title="Featured homes and exclusive listings" subtitle={`${state.websiteSnapshot.source} · ${state.websiteSnapshot.capturedAt}`} />
@@ -584,6 +818,15 @@ function MatchingEngine({ state, actions }: { state: DemoState; actions: Actions
   const selectedClient = state.clients.find((client) => client.id === state.selectedClientId) || state.clients[0];
   const matches = state.matches.filter((match) => match.clientId === selectedClient.id);
   const [tab, setTab] = useState<'All' | 'On-market' | 'Off-market' | 'Developer stock' | 'Investment'>('All');
+  const location = useLocation();
+
+  useEffect(() => {
+    const requestedTab = new URLSearchParams(location.search).get('tab');
+    if (requestedTab && ['All', 'On-market', 'Off-market', 'Developer stock', 'Investment'].includes(requestedTab)) {
+      setTab(requestedTab as 'All' | 'On-market' | 'Off-market' | 'Developer stock' | 'Investment');
+    }
+  }, [location.search]);
+
   const visibleMatches = tab === 'All' ? matches : matches.filter((match) => match.category === tab);
 
   return (
@@ -592,16 +835,16 @@ function MatchingEngine({ state, actions }: { state: DemoState; actions: Actions
         eyebrow="Hero demo"
         title="Matching Engine"
         subtitle="Transparent client-to-property intelligence with reason chips, conflicts, last verified date, and approve-gated outreach."
-        action={<><Badge tone="good">No hidden scores</Badge><Button onClick={actions.simulateAllClientOutreach}><Send size={15} /> Simulate all-client outreach</Button></>}
+        action={<><Badge tone="good">No hidden scores</Badge><Button disabled={actions.isAiRunning('all-client-outreach')} onClick={actions.simulateAllClientOutreach}><Send size={15} /> {actions.isAiRunning('all-client-outreach') ? 'Drafting...' : 'Simulate all-client outreach'}</Button></>}
       />
       <div className="matching-layout">
         <Surface>
           <SurfaceHeader title="Client selector" subtitle="Search by name, corridor, intent band, or adviser." />
           <div className="client-picker">
             {state.clients.map((client) => (
-              <button key={client.id} className={client.id === selectedClient.id ? 'selected' : ''} onClick={() => actions.selectClient(client.id)}>
+              <button key={client.id} className={client.id === selectedClient.id ? 'selected' : ''} disabled={actions.isAiRunning(`select-client:${client.id}`)} onClick={() => actions.selectClient(client.id)}>
                 <strong>{client.name}</strong>
-                <span>{client.intentBand} · {client.corridor}</span>
+                <span>{actions.isAiRunning(`select-client:${client.id}`) ? 'Refreshing matches...' : `${client.intentBand} · ${client.corridor}`}</span>
               </button>
             ))}
           </div>
@@ -616,7 +859,21 @@ function MatchingEngine({ state, actions }: { state: DemoState; actions: Actions
           </div>
           <div className="tabs">
             {(['All', 'On-market', 'Off-market', 'Developer stock', 'Investment'] as const).map((item) => (
-              <button key={item} className={tab === item ? 'active' : ''} onClick={() => setTab(item)}>{item}</button>
+              <button
+                key={item}
+                className={tab === item ? 'active' : ''}
+                disabled={actions.isAiRunning(`match-tab:${item}`)}
+                onClick={() => actions.runAiAction({
+                  key: `match-tab:${item}`,
+                  agentName: 'Matching Engine',
+                  title: 'Refreshing match category',
+                  targetLabel: `${selectedClient.name} · ${item}`,
+                  steps: aiStepPresets.matching,
+                  loadingLabel: 'Analysing...',
+                }, () => setTab(item))}
+              >
+                {actions.isAiRunning(`match-tab:${item}`) ? 'Analysing...' : item}
+              </button>
             ))}
           </div>
           <div className="match-list">
@@ -641,7 +898,12 @@ function MatchingEngine({ state, actions }: { state: DemoState; actions: Actions
                     <p>{selectedClient.name} matches this asset through {match.reasonChips.join(', ')} plus Black Diamondz source metadata from {property.sourceLabel}. This is an explainable match suggestion, not a hidden ranking or qualification decision.</p>
                   </details>
                   <div className="card-actions">
-                    <Button onClick={() => actions.addApproval('Luxury Property Matching Agent', 'match', match.id, match.outreachDraft, ['Client profile', 'Property inventory', 'Engagement signals'])}><Send size={14} /> Draft outreach</Button>
+                    <Button
+                      disabled={actions.isAiRunning(approvalKey('Luxury Property Matching Agent', 'match', match.id))}
+                      onClick={() => actions.addApproval('Luxury Property Matching Agent', 'match', match.id, match.outreachDraft, ['Client profile', 'Property inventory', 'Engagement signals'])}
+                    >
+                      <Send size={14} /> {actions.isAiRunning(approvalKey('Luxury Property Matching Agent', 'match', match.id)) ? 'Drafting...' : 'Draft outreach'}
+                    </Button>
                     <Button variant="secondary" onClick={() => actions.open({ type: 'property', id: property.id })}>Open asset</Button>
                   </div>
                 </article>
@@ -689,7 +951,7 @@ function Conversations({ state, actions }: { state: DemoState; actions: Actions 
         id: thread.id,
         cells: [thread.subject, state.clients.find((client) => client.id === thread.clientId)?.name || thread.clientId, thread.channel, thread.linkedObject, thread.translationRequired ? 'Translation needed' : thread.status],
         onClick: () => actions.open({ type: 'conversation', id: thread.id }),
-        action: <Button variant="secondary" onClick={() => actions.addApproval('Email Intelligence Agent', 'conversation', thread.id, `Draft reply for ${thread.subject}; held for adviser approval.`, ['Conversation thread', 'Client profile'])}><MessageSquare size={14} /> Draft reply</Button>,
+        action: <Button variant="secondary" disabled={actions.isAiRunning(approvalKey('Email Intelligence Agent', 'conversation', thread.id))} onClick={() => actions.addApproval('Email Intelligence Agent', 'conversation', thread.id, `Draft reply for ${thread.subject}; held for adviser approval.`, ['Conversation thread', 'Client profile'])}><MessageSquare size={14} /> {actions.isAiRunning(approvalKey('Email Intelligence Agent', 'conversation', thread.id)) ? 'Drafting...' : 'Draft reply'}</Button>,
       }))} />
     </>
   );
@@ -717,7 +979,13 @@ function Concierge({ state, actions }: { state: DemoState; actions: Actions }) {
         id: request.id,
         cells: [request.type, state.clients.find((client) => client.id === request.clientId)?.name || request.clientId, request.priority, request.partner, request.status],
         onClick: () => actions.open({ type: 'concierge', id: request.id }),
-        action: <Button variant="secondary" onClick={() => request.status === 'Completed' ? actions.export('concierge_request', request.id) : actions.routeConcierge(request.id)}>{request.status === 'Completed' ? <FileText size={14} /> : <ChevronRight size={14} />} {request.status === 'Completed' ? 'Proof' : 'Route'}</Button>,
+        action: <Button
+          variant="secondary"
+          disabled={actions.isAiRunning(request.status === 'Completed' ? exportKey('concierge_request', request.id) : `concierge-route:${request.id}`)}
+          onClick={() => request.status === 'Completed' ? actions.export('concierge_request', request.id) : actions.routeConcierge(request.id)}
+        >
+          {request.status === 'Completed' ? <FileText size={14} /> : <ChevronRight size={14} />} {actions.isAiRunning(request.status === 'Completed' ? exportKey('concierge_request', request.id) : `concierge-route:${request.id}`) ? 'Checking...' : request.status === 'Completed' ? 'Proof' : 'Route'}
+        </Button>,
       }))} />
     </>
   );
@@ -776,8 +1044,8 @@ function Automations({ actions }: { state: DemoState; actions: Actions }) {
 function Reports({ state, actions }: { state: DemoState; actions: Actions }) {
   return (
     <>
-      <Header eyebrow="Intelligence" title="Reports" subtitle="Pipeline value, source performance, AI approval rate, concierge completion, and settlement pipeline." action={<Button onClick={() => actions.export('report', 'executive') }><FileText size={15} /> Export report</Button>} />
-      <MetricGrid metrics={state.metrics} />
+      <Header eyebrow="Intelligence" title="Reports" subtitle="Pipeline value, source performance, AI approval rate, concierge completion, and settlement pipeline." action={<Button disabled={actions.isAiRunning(exportKey('report', 'executive'))} onClick={() => actions.export('report', 'executive') }><FileText size={15} /> {actions.isAiRunning(exportKey('report', 'executive')) ? 'Exporting...' : 'Export report'}</Button>} />
+      <MetricGrid metrics={state.metrics} actions={actions} />
       <Surface>
         <SurfaceHeader title="Pipeline signal" subtitle="Muted chart preview for executive reporting." />
         <div className="chart">{[42, 68, 54, 76, 71, 88, 79, 92].map((height, index) => <span key={index} style={{ height: `${height}%` }} />)}</div>
@@ -813,7 +1081,9 @@ function IntegrationCard({ integration, actions }: { integration: Integration; a
       <div className="card-body">
         <div className="reason-row">{integration.scopes.map((scope) => <Badge key={scope}>{scope}</Badge>)}</div>
         {integration.crossBorderCaution && <p className="warning">{integration.crossBorderCaution}</p>}
-        <Button variant="secondary" onClick={() => actions.syncIntegration(integration.id)}>Sync now</Button>
+        <Button variant="secondary" disabled={actions.isAiRunning(syncKey(integration.id))} onClick={() => actions.syncIntegration(integration.id)}>
+          {actions.isAiRunning(syncKey(integration.id)) ? 'Syncing...' : 'Sync now'}
+        </Button>
       </div>
     </Surface>
   );
@@ -826,7 +1096,7 @@ function KnowledgeBase({ state, actions }: { state: DemoState; actions: Actions 
 function PrivacyCompliance({ state, actions }: { state: DemoState; actions: Actions }) {
   return (
     <>
-      <Header eyebrow="Governance" title="Privacy & Compliance" subtitle="Consent, outbound approvals, AI overrides, role access, retention, and immutable audit logs." action={<Button onClick={() => actions.export('audit_log', 'privacy') }><FileText size={15} /> Export audit</Button>} />
+      <Header eyebrow="Governance" title="Privacy & Compliance" subtitle="Consent, outbound approvals, AI overrides, role access, retention, and immutable audit logs." action={<Button disabled={actions.isAiRunning(exportKey('audit_log', 'privacy'))} onClick={() => actions.export('audit_log', 'privacy') }><FileText size={15} /> {actions.isAiRunning(exportKey('audit_log', 'privacy')) ? 'Exporting...' : 'Export audit'}</Button>} />
       <div className="page-grid two">
         <Surface>
           <SurfaceHeader title="Guardrails" subtitle="Human oversight and explainability are built into the demo." />
@@ -919,10 +1189,36 @@ function RowList<T>({ items, render }: { items: T[]; render: (item: T) => React.
   return <div className="row-list">{items.map((item, index) => <div key={index}>{render(item)}</div>)}</div>;
 }
 
-function ApprovalRail({ approvals, actions }: { approvals: ApprovalItem[]; actions: Actions }) {
+function LiveAiRunPanel({ run }: { run: AiRun }) {
+  const progress = run.steps.length > 1 ? ((run.activeStep + 1) / run.steps.length) * 100 : 100;
+  return (
+    <article className="live-ai-panel" role="status" aria-live="polite">
+      <div className="live-ai-top">
+        <div>
+          <p className="eyebrow">Live AI Run</p>
+          <h3>{run.title}</h3>
+          <span>{run.agentName} · {run.targetLabel}</span>
+        </div>
+        <Badge tone={run.status === 'complete' ? 'good' : 'warn'}>{run.status === 'complete' ? 'Ready' : 'Running'}</Badge>
+      </div>
+      <div className="ai-progress" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>
+      <ol className="ai-step-list">
+        {run.steps.map((step, index) => (
+          <li key={step} className={classNames(index < run.activeStep && 'done', index === run.activeStep && run.status === 'running' && 'active', run.status === 'complete' && 'done')}>
+            <span>{index < run.activeStep || run.status === 'complete' ? <Check size={11} /> : index === run.activeStep ? <span className="ai-pulse-dot" /> : null}</span>
+            {step}
+          </li>
+        ))}
+      </ol>
+    </article>
+  );
+}
+
+function ApprovalRail({ approvals, actions, aiRun }: { approvals: ApprovalItem[]; actions: Actions; aiRun: AiRun | null }) {
   const pending = approvals.filter((approval) => approval.status === 'Drafted').slice(0, 5);
   return (
     <aside className="approval-rail">
+      {aiRun && <LiveAiRunPanel run={aiRun} />}
       <div className="rail-header">
         <div>
           <p className="eyebrow">Human control</p>
@@ -1026,9 +1322,9 @@ function PropertyDrawer({ property, state, actions }: { property: LuxuryProperty
         </div>
         <div className="reason-row">{property.fitTags.map((tag) => <Badge key={tag}>{tag}</Badge>)}</div>
         <div className="drawer-actions">
-          <Button onClick={() => actions.addApproval('Luxury Property Matching Agent', 'property', property.id, `Prepare discreet buyer shortlist for ${property.displayAddress}, ${property.market}. Approval required before external share.`, ['Black Diamondz Website CMS', property.sourceListingId, 'Buyer profiles'])}>Match buyers</Button>
-          <Button variant="secondary" onClick={() => actions.addApproval('Club Diamondz Concierge Agent', 'property', property.id, `Draft members-only access note for ${property.name}. Audience, consent, and adviser approval required.`, ['Club Diamondz', property.sourceListingId])}>Club access draft</Button>
-          <Button variant="secondary" onClick={() => actions.export('property', property.id)}>Export pack</Button>
+          <Button disabled={actions.isAiRunning(approvalKey('Luxury Property Matching Agent', 'property', property.id))} onClick={() => actions.addApproval('Luxury Property Matching Agent', 'property', property.id, `Prepare discreet buyer shortlist for ${property.displayAddress}, ${property.market}. Approval required before external share.`, ['Black Diamondz Website CMS', property.sourceListingId, 'Buyer profiles'])}>{actions.isAiRunning(approvalKey('Luxury Property Matching Agent', 'property', property.id)) ? 'Matching...' : 'Match buyers'}</Button>
+          <Button variant="secondary" disabled={actions.isAiRunning(approvalKey('Club Diamondz Concierge Agent', 'property', property.id))} onClick={() => actions.addApproval('Club Diamondz Concierge Agent', 'property', property.id, `Draft members-only access note for ${property.name}. Audience, consent, and adviser approval required.`, ['Club Diamondz', property.sourceListingId])}>{actions.isAiRunning(approvalKey('Club Diamondz Concierge Agent', 'property', property.id)) ? 'Drafting...' : 'Club access draft'}</Button>
+          <Button variant="secondary" disabled={actions.isAiRunning(exportKey('property', property.id))} onClick={() => actions.export('property', property.id)}>{actions.isAiRunning(exportKey('property', property.id)) ? 'Exporting...' : 'Export pack'}</Button>
         </div>
       </Surface>
       <Surface>

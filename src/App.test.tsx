@@ -48,8 +48,12 @@ describe('Black Diamondz Intelligence Platform app', () => {
     expect(screen.getByText('Adrian Solis')).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('button', { name: /Draft outreach/i })[0]);
 
-    expect(screen.getAllByText(/Suggested private briefing/i)[0]).toBeInTheDocument();
-    expect(screen.getAllByRole('button', { name: /Approve/i })[0]).toBeInTheDocument();
+    expect(screen.getByText('Live AI Run')).toBeInTheDocument();
+    expect(screen.getByText('Reading client profile')).toBeInTheDocument();
+    return waitFor(() => {
+      expect(screen.getAllByText(/Suggested private briefing/i)[0]).toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: /Approve/i })[0]).toBeInTheDocument();
+    });
   });
 
   it('simulates outreach drafts for all clients without sending externally', async () => {
@@ -57,8 +61,9 @@ describe('Black Diamondz Intelligence Platform app', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Simulate all-client outreach/i }));
 
-    expect(screen.getByText(/Draft for Aurelia Chen/i)).toBeInTheDocument();
+    expect(screen.getByText('Simulating all-client outreach')).toBeInTheDocument();
     await waitFor(() => {
+      expect(screen.getByText(/Draft for Aurelia Chen/i)).toBeInTheDocument();
       const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '{}');
       const newDrafts = stored.approvals.filter((approval: { createdAt: string }) => approval.createdAt === 'Just now');
       const draftAuditLogs = stored.auditLogs.filter((log: { action: string }) => log.action === 'ai_draft_created');
@@ -88,11 +93,14 @@ describe('Black Diamondz Intelligence Platform app', () => {
     expect(screen.getByText('BDZ-1329')).toBeInTheDocument();
   });
 
-  it('runs website CMS sync and opens Club Diamondz concierge lanes', () => {
+  it('runs website CMS sync and opens Club Diamondz concierge lanes', async () => {
     const integrations = renderApp('/integrations');
 
     fireEvent.click(screen.getAllByRole('button', { name: /Sync now/i })[0]);
-    expect(screen.getByText(/website_cms_sync_simulated/i)).toBeInTheDocument();
+    expect(screen.getByText('Reading Black Diamondz Website CMS')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText(/website_cms_sync_simulated/i)).toBeInTheDocument();
+    });
 
     integrations.unmount();
     renderApp('/concierge');
@@ -100,6 +108,42 @@ describe('Black Diamondz Intelligence Platform app', () => {
     expect(screen.getAllByText('Network')[0]).toBeInTheDocument();
     expect(screen.getAllByText('Events')[0]).toBeInTheDocument();
     expect(screen.getAllByText('Lifestyle')[0]).toBeInTheDocument();
+  });
+
+  it('makes command centre metrics navigate to their relevant work areas', () => {
+    const cases = [
+      [/Club Diamondz access requests/i, 'Concierge'],
+      [/Featured inventory value/i, 'Property Inventory'],
+      [/Off-market matches/i, 'Matching Engine'],
+      [/AI approvals pending/i, 'Approval Queue'],
+      [/Concierge completion/i, 'Concierge'],
+      [/Campaign conversion/i, 'Campaigns'],
+      [/Average response time/i, 'Conversations'],
+      [/Audit coverage/i, 'Privacy & Compliance'],
+    ] as const;
+
+    for (const [metric, expectedHeading] of cases) {
+      const view = renderApp('/command-centre');
+
+      fireEvent.click(screen.getByRole('button', { name: metric }));
+      expect(screen.getByRole('heading', { name: expectedHeading })).toBeInTheDocument();
+
+      view.unmount();
+      window.localStorage.clear();
+    }
+  });
+
+  it('runs report export through the live AI panel before creating an audit log', async () => {
+    renderApp('/reports');
+
+    fireEvent.click(screen.getByRole('button', { name: /Export report/i }));
+    expect(screen.getByText('Live AI Run')).toBeInTheDocument();
+    expect(screen.getByText('Aggregating private-office signals')).toBeInTheDocument();
+
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '{}');
+      expect(stored.auditLogs.some((log: { action: string; objectType: string }) => log.action === 'simulated_export_created' && log.objectType === 'report')).toBe(true);
+    });
   });
 
   it('does not expose a legacy /agents flow', () => {
